@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import string
 import sys
 from dataclasses import dataclass
 from typing import Callable
@@ -29,7 +30,7 @@ from openai import OpenAI, OpenAIError
 @dataclass(frozen=True)
 class Provider:
     name: str
-    base_url: str
+    base_url: str  # may contain {ENV_VAR} placeholders, filled from the environment
     model: str
     key_env: str | None  # None = no API key required
 
@@ -37,6 +38,17 @@ class Provider:
         if self.key_env is None:
             return "anonymous"  # the SDK requires a non-empty value
         return os.getenv(self.key_env) or None
+
+    def url_vars(self) -> list[str]:
+        return [f for _, f, _, _ in string.Formatter().parse(self.base_url) if f]
+
+    def missing_env(self) -> list[str]:
+        """Environment variables this provider needs but that are not set."""
+        needed = ([self.key_env] if self.key_env else []) + self.url_vars()
+        return [v for v in needed if not os.getenv(v)]
+
+    def url(self) -> str:
+        return self.base_url.format(**{v: os.environ[v] for v in self.url_vars()})
 
 
 # Order = fallback priority. All endpoints are OpenAI-compatible.
@@ -51,6 +63,26 @@ PROVIDERS: list[Provider] = [
     # Rate limits vary per model; meant for prototyping, not production.
     Provider("nvidia", "https://integrate.api.nvidia.com/v1",
              "nvidia/nemotron-3-ultra-550b-a55b", "NVIDIA_API_KEY"),
+    # 10,000 Neurons/day free. Needs an API token with Workers AI permission
+    # and the account ID (dashboard URL / Workers AI page).
+    Provider("cloudflare",
+             "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+             "@cf/openai/gpt-oss-120b", "CLOUDFLARE_API_TOKEN"),
+    # 3M tokens every 30 days, EU-hosted, prompts not logged.
+    Provider("axforge", "https://api.axforge.ai/v1",
+             "qwen3.8-27b", "AXFORGE_API_KEY"),
+    # Weekly free allowance with a GitHub sign-in (account 30+ days old).
+    Provider("runcrate", "https://api.runcrate.ai/v1",
+             "deepseek-ai/DeepSeek-V4.1-Flash", "RUNCRATE_API_KEY"),
+    # Z AI international platform; GLM-4.7-Flash is free, 1 request at a time.
+    Provider("zai", "https://api.z.ai/api/paas/v4",
+             "glm-4.7-flash", "ZAI_API_KEY"),
+    # ~1M tokens/month after SMS verification; model lineup rotates (see /v1/models).
+    Provider("gonka", "https://proxy.gonkabroker.com/v1",
+             "deepseek-ai/DeepSeek-V4-Flash-0731", "GONKA_API_KEY"),
+    # Trial key: 1,000 calls/month, non-commercial use only - kept late on purpose.
+    Provider("cohere", "https://api.cohere.ai/compatibility/v1",
+             "command-a-03-2025", "COHERE_API_KEY"),
     # No key: ~200 requests/hour per IP. kilo-auto/free routes to whichever free
     # model is in Kilo's (often changing) pool; it may log prompts.
     Provider("kilo", "https://api.kilo.ai/api/gateway",
@@ -58,6 +90,9 @@ PROVIDERS: list[Provider] = [
     # Anonymous tier: ~2 requests/min per IP per model, no signup.
     Provider("ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
              "gpt-oss-120b", None),
+    # No key, but undocumented: may stop working without notice. Last resort.
+    Provider("llm7", "https://api.llm7.io/v1",
+             "gpt-oss:20b", None),
 ]
 
 
@@ -83,11 +118,11 @@ def chat(messages: list[Message], provider: str | None = None, timeout: float = 
 
     errors: list[str] = []
     for p in candidates:
-        key = p.api_key()
-        if key is None:
-            errors.append(f"{p.name}: {p.key_env} not set")
+        missing = p.missing_env()
+        if missing:
+            errors.append(f"{p.name}: {', '.join(missing)} not set")
             continue
-        client = OpenAI(base_url=p.base_url, api_key=key, timeout=timeout, max_retries=1)
+        client = OpenAI(base_url=p.url(), api_key=p.api_key(), timeout=timeout, max_retries=1)
         parts: list[str] = []
         try:
             if on_token is None:
