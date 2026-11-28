@@ -47,6 +47,10 @@ PROVIDERS: list[Provider] = [
              "gemini-2.5-flash", "GEMINI_API_KEY"),
     Provider("openrouter", "https://openrouter.ai/api/v1",
              "google/gemma-4-31b-it:free", "OPENROUTER_API_KEY"),
+    # Free with an NVIDIA Developer Program account (key starts with "nvapi-").
+    # Rate limits vary per model; meant for prototyping, not production.
+    Provider("nvidia", "https://integrate.api.nvidia.com/v1",
+             "nvidia/nemotron-3-ultra-550b-a55b", "NVIDIA_API_KEY"),
     # No key: ~200 requests/hour per IP. kilo-auto/free routes to whichever free
     # model is in Kilo's (often changing) pool; it may log prompts.
     Provider("kilo", "https://api.kilo.ai/api/gateway",
