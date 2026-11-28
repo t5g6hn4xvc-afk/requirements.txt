@@ -47,6 +47,10 @@ PROVIDERS: list[Provider] = [
              "gemini-2.5-flash", "GEMINI_API_KEY"),
     Provider("openrouter", "https://openrouter.ai/api/v1",
              "google/gemma-4-31b-it:free", "OPENROUTER_API_KEY"),
+    # No key: ~200 requests/hour per IP. kilo-auto/free routes to whichever free
+    # model is in Kilo's (often changing) pool; it may log prompts.
+    Provider("kilo", "https://api.kilo.ai/api/gateway",
+             "kilo-auto/free", None),
     # Anonymous tier: ~2 requests/min per IP per model, no signup.
     Provider("ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
              "gpt-oss-120b", None),

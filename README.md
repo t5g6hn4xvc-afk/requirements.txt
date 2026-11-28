@@ -23,5 +23,7 @@ In chat mode: `/reset` clears the history, `/exit` (or Ctrl+D) quits. Only the
 last `--max-history` messages (default 20) are sent, to stay within free-tier
 token limits.
 
-Providers tried in order: Groq → Gemini → OpenRouter → OVHcloud (anonymous, no key).
+Providers tried in order: Groq → Gemini → OpenRouter → Kilo Code (no key) →
+OVHcloud (no key). Kilo's `kilo-auto/free` picks a model from its free pool and
+may log prompts, so don't send it anything private.
 Edit `PROVIDERS` in `client.py` to change models or order.
