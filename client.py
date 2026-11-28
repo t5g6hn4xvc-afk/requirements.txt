@@ -6,8 +6,11 @@ Providers and limits come from https://github.com/mnfst/awesome-free-llm-apis
 Usage:
     pip install -r requirements.txt
     cp .env.example .env   # add your keys
-    python client.py "Explain recursion in one sentence"
+    python client.py "Explain recursion in one sentence"   # one question
     python client.py --provider groq "Hello"
+    python client.py                                       # interactive chat with history
+
+Chat commands: /reset (clear history), /exit (or Ctrl+D)
 """
 
 from __future__ import annotations
@@ -48,8 +51,11 @@ PROVIDERS: list[Provider] = [
 ]
 
 
-def chat(prompt: str, provider: str | None = None, timeout: float = 60.0) -> tuple[str, str]:
-    """Send `prompt` and return (provider_name, reply). Raises RuntimeError if all fail."""
+Message = dict[str, str]
+
+
+def chat(messages: list[Message], provider: str | None = None, timeout: float = 60.0) -> tuple[str, str]:
+    """Send the conversation and return (provider_name, reply). Raises RuntimeError if all fail."""
     candidates = [p for p in PROVIDERS if provider in (None, p.name)]
     if not candidates:
         raise ValueError(f"Unknown provider {provider!r}; choose from {[p.name for p in PROVIDERS]}")
@@ -64,7 +70,7 @@ def chat(prompt: str, provider: str | None = None, timeout: float = 60.0) -> tup
         try:
             resp = client.chat.completions.create(
                 model=p.model,
-                messages=[{"role": "user", "content": prompt}],
+                messages=messages,
             )
             return p.name, (resp.choices[0].message.content or "").strip()
         except OpenAIError as e:  # rate limit, auth, network, model removed...
@@ -72,15 +78,65 @@ def chat(prompt: str, provider: str | None = None, timeout: float = 60.0) -> tup
     raise RuntimeError("All providers failed:\n  " + "\n  ".join(errors))
 
 
+def trim(history: list[Message], max_messages: int) -> list[Message]:
+    """Keep the system prompt (if any) plus the last `max_messages` messages.
+
+    Free tiers have small token limits, so very long histories would start failing.
+    """
+    system = [m for m in history[:1] if m["role"] == "system"]
+    rest = history[len(system):]
+    return system + rest[-max_messages:]
+
+
+def repl(provider: str | None, system: str | None, max_messages: int) -> int:
+    base: list[Message] = [{"role": "system", "content": system}] if system else []
+    history = list(base)
+    print("Chat started. Commands: /reset, /exit (or Ctrl+D).")
+    while True:
+        try:
+            text = input("\nyou> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not text:
+            continue
+        if text in ("/exit", "/quit"):
+            return 0
+        if text == "/reset":
+            history = list(base)
+            print("(history cleared)")
+            continue
+
+        history.append({"role": "user", "content": text})
+        history = trim(history, max_messages)
+        try:
+            name, reply = chat(history, provider)
+        except RuntimeError as e:
+            history.pop()  # drop the unanswered message so the user can retry
+            print(e, file=sys.stderr)
+            continue
+        history.append({"role": "assistant", "content": reply})
+        print(f"[{name}]> {reply}")
+
+
 def main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("prompt")
+    parser.add_argument("prompt", nargs="?", help="one-off question; omit to start an interactive chat")
     parser.add_argument("--provider", choices=[p.name for p in PROVIDERS],
                         help="use only this provider (default: try all in order)")
+    parser.add_argument("--system", help="system prompt for the chat")
+    parser.add_argument("--max-history", type=int, default=20,
+                        help="messages kept in chat history (default: 20)")
     args = parser.parse_args()
+
+    if args.prompt is None:
+        return repl(args.provider, args.system, args.max_history)
+
+    messages: list[Message] = [{"role": "system", "content": args.system}] if args.system else []
+    messages.append({"role": "user", "content": args.prompt})
     try:
-        name, reply = chat(args.prompt, args.provider)
+        name, reply = chat(messages, args.provider)
     except RuntimeError as e:
         print(e, file=sys.stderr)
         return 1
