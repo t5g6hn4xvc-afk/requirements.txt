@@ -1,11 +1,10 @@
 """Minimal client that tries free LLM APIs in order until one answers.
 
+No dependencies: only the Python standard library, so it starts instantly.
 Providers and limits come from https://github.com/mnfst/awesome-free-llm-apis
-(free tiers change often - check each provider's own page).
 
 Usage:
-    pip install -r requirements.txt
-    cp .env.example .env   # add your keys
+    cp .env.example .env                                   # add your keys
     python client.py "Explain recursion in one sentence"   # one question
     python client.py --provider groq "Hello"
     python client.py                                       # interactive chat with history
@@ -16,174 +15,143 @@ Chat commands: /reset (clear history), /exit (or Ctrl+D)
 
 from __future__ import annotations
 
-import argparse
+import http.client
+import json
 import os
-import string
 import sys
-from dataclasses import dataclass
-from typing import Callable
+import urllib.error
+import urllib.request
 
-from dotenv import load_dotenv
-from openai import OpenAI, OpenAIError
-
-
-@dataclass(frozen=True)
-class Provider:
-    name: str
-    base_url: str  # may contain {ENV_VAR} placeholders, filled from the environment
-    model: str
-    key_env: str | None  # None = no API key required
-
-    def api_key(self) -> str | None:
-        if self.key_env is None:
-            return "anonymous"  # the SDK requires a non-empty value
-        return os.getenv(self.key_env) or None
-
-    def url_vars(self) -> list[str]:
-        return [f for _, f, _, _ in string.Formatter().parse(self.base_url) if f]
-
-    def missing_env(self) -> list[str]:
-        """Environment variables this provider needs but that are not set."""
-        needed = ([self.key_env] if self.key_env else []) + self.url_vars()
-        return [v for v in needed if not os.getenv(v)]
-
-    def url(self) -> str:
-        return self.base_url.format(**{v: os.environ[v] for v in self.url_vars()})
-
-
-# Order = fallback priority. All endpoints are OpenAI-compatible.
-PROVIDERS: list[Provider] = [
-    Provider("groq", "https://api.groq.com/openai/v1",
-             "openai/gpt-oss-120b", "GROQ_API_KEY"),
-    Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/",
-             "gemini-2.5-flash", "GEMINI_API_KEY"),
-    Provider("openrouter", "https://openrouter.ai/api/v1",
-             "google/gemma-4-31b-it:free", "OPENROUTER_API_KEY"),
-    # Free with an NVIDIA Developer Program account (key starts with "nvapi-").
-    # Rate limits vary per model; meant for prototyping, not production.
-    Provider("nvidia", "https://integrate.api.nvidia.com/v1",
-             "nvidia/nemotron-3-ultra-550b-a55b", "NVIDIA_API_KEY"),
-    # 10,000 Neurons/day free. Needs an API token with Workers AI permission
-    # and the account ID (dashboard URL / Workers AI page).
-    Provider("cloudflare",
-             "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
-             "@cf/openai/gpt-oss-120b", "CLOUDFLARE_API_TOKEN"),
-    # 3M tokens every 30 days, EU-hosted, prompts not logged.
-    Provider("axforge", "https://api.axforge.ai/v1",
-             "qwen3.8-27b", "AXFORGE_API_KEY"),
-    # Weekly free allowance with a GitHub sign-in (account 30+ days old).
-    Provider("runcrate", "https://api.runcrate.ai/v1",
-             "deepseek-ai/DeepSeek-V4.1-Flash", "RUNCRATE_API_KEY"),
-    # Z AI international platform; GLM-4.7-Flash is free, 1 request at a time.
-    Provider("zai", "https://api.z.ai/api/paas/v4",
-             "glm-4.7-flash", "ZAI_API_KEY"),
-    # ~1M tokens/month after SMS verification; model lineup rotates (see /v1/models).
-    Provider("gonka", "https://proxy.gonkabroker.com/v1",
-             "deepseek-ai/DeepSeek-V4-Flash-0731", "GONKA_API_KEY"),
-    # Trial key: 1,000 calls/month, non-commercial use only - kept late on purpose.
-    Provider("cohere", "https://api.cohere.ai/compatibility/v1",
-             "command-a-03-2025", "COHERE_API_KEY"),
-    # No key: ~200 requests/hour per IP. kilo-auto/free routes to whichever free
-    # model is in Kilo's (often changing) pool; it may log prompts.
-    Provider("kilo", "https://api.kilo.ai/api/gateway",
-             "kilo-auto/free", None),
-    # Anonymous tier: ~2 requests/min per IP per model, no signup.
-    Provider("ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
-             "gpt-oss-120b", None),
-    # No key, but undocumented: may stop working without notice. Last resort.
-    Provider("llm7", "https://api.llm7.io/v1",
-             "gpt-oss:20b", None),
+# (name, base_url, model, key_env). Order = fallback priority; all are OpenAI-compatible.
+# key_env None = no key needed. {VAR} in the URL is filled from the environment.
+PROVIDERS = [
+    ("groq", "https://api.groq.com/openai/v1", "openai/gpt-oss-120b", "GROQ_API_KEY"),
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
+     "gemini-2.5-flash", "GEMINI_API_KEY"),
+    ("openrouter", "https://openrouter.ai/api/v1", "google/gemma-4-31b-it:free", "OPENROUTER_API_KEY"),
+    ("nvidia", "https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3-ultra-550b-a55b", "NVIDIA_API_KEY"),
+    ("cloudflare", "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+     "@cf/openai/gpt-oss-120b", "CLOUDFLARE_API_TOKEN"),
+    ("axforge", "https://api.axforge.ai/v1", "qwen3.8-27b", "AXFORGE_API_KEY"),
+    ("runcrate", "https://api.runcrate.ai/v1", "deepseek-ai/DeepSeek-V4.1-Flash", "RUNCRATE_API_KEY"),
+    ("zai", "https://api.z.ai/api/paas/v4", "glm-4.7-flash", "ZAI_API_KEY"),
+    ("gonka", "https://proxy.gonkabroker.com/v1", "deepseek-ai/DeepSeek-V4-Flash-0731", "GONKA_API_KEY"),
+    ("cohere", "https://api.cohere.ai/compatibility/v1", "command-a-03-2025", "COHERE_API_KEY"),
+    ("kilo", "https://api.kilo.ai/api/gateway", "kilo-auto/free", None),
+    ("ovhcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", "gpt-oss-120b", None),
+    ("llm7", "https://api.llm7.io/v1", "gpt-oss:20b", None),
 ]
+BY_NAME = {p[0]: p for p in PROVIDERS}
+NAMES = list(BY_NAME)
+TIMEOUT = 30  # seconds without data before giving up on a provider
 
 
-Message = dict[str, str]
+def load_env(path: str = ".env") -> None:
+    """Read KEY=VALUE lines from .env (existing environment variables win)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                key, sep, value = line.strip().partition("=")
+                if sep and key and not key.startswith("#"):
+                    os.environ.setdefault(key.strip(), value.strip().strip("'\""))
+    except FileNotFoundError:
+        pass
 
 
-OnToken = Callable[[str, str], None]  # (provider_name, text_piece)
+def call(name: str, base_url: str, model: str, key_env: str | None,
+         messages: list[dict], on_token) -> str:
+    """Send one request; stream pieces to `on_token` if given. Returns the full reply."""
+    try:
+        url = base_url.format_map(os.environ)
+    except KeyError as e:
+        raise LookupError(f"{e.args[0]} not set") from None
+    key = os.environ.get(key_env) if key_env else "anonymous"
+    if not key:
+        raise LookupError(f"{key_env} not set")
 
-
-def chat(messages: list[Message], provider: str | None = None, timeout: float = 60.0,
-         on_token: OnToken | None = None) -> tuple[str, str]:
-    """Send the conversation and return (provider_name, full_reply).
-
-    If `on_token` is given the reply is streamed and `on_token` is called for each
-    piece of text as it arrives. The next provider is tried only if the current one
-    fails before sending any text; a failure mid-answer raises right away, so a
-    half-printed reply is never followed by a second, different one.
-    Raises RuntimeError if every provider fails.
-    """
-    candidates = [p for p in PROVIDERS if provider in (None, p.name)]
-    if not candidates:
-        raise ValueError(f"Unknown provider {provider!r}; choose from {[p.name for p in PROVIDERS]}")
-
-    errors: list[str] = []
-    for p in candidates:
-        missing = p.missing_env()
-        if missing:
-            errors.append(f"{p.name}: {', '.join(missing)} not set")
-            continue
-        client = OpenAI(base_url=p.url(), api_key=p.api_key(), timeout=timeout, max_retries=1)
+    body = {"model": model, "messages": messages, "stream": on_token is not None}
+    req = urllib.request.Request(
+        url.rstrip("/") + "/chat/completions", data=json.dumps(body).encode(),
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+                 "User-Agent": "free-llm-client/1.0"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        if on_token is None:
+            return (json.load(resp)["choices"][0]["message"].get("content") or "").strip()
         parts: list[str] = []
-        try:
-            if on_token is None:
-                resp = client.chat.completions.create(model=p.model, messages=messages)
-                return p.name, (resp.choices[0].message.content or "").strip()
+        for raw in resp:  # Server-Sent Events: "data: {...}" lines
+            line = raw.strip()
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                break
+            choices = json.loads(data).get("choices")
+            piece = choices and (choices[0].get("delta") or {}).get("content")
+            if piece:
+                parts.append(piece)
+                on_token(name, piece)
+        return "".join(parts).strip()
 
-            stream = client.chat.completions.create(model=p.model, messages=messages, stream=True)
-            for chunk in stream:
-                if not chunk.choices:  # some providers send usage-only chunks
-                    continue
-                piece = chunk.choices[0].delta.content
-                if piece:
-                    parts.append(piece)
-                    on_token(p.name, piece)
-            return p.name, "".join(parts).strip()
-        except OpenAIError as e:  # rate limit, auth, network, model removed...
-            if parts:
-                raise RuntimeError(f"{p.name} failed mid-answer: {type(e).__name__}: {e}") from e
-            errors.append(f"{p.name}: {type(e).__name__}: {e}")
+
+def http_error(e: Exception) -> str:
+    if isinstance(e, urllib.error.HTTPError):
+        detail = e.read(300).decode("utf-8", "replace").strip()
+        return f"HTTP {e.code}: {detail}"
+    return f"{type(e).__name__}: {e}"
+
+
+def chat(messages: list[dict], order: list[str], on_token=None) -> tuple[str, str]:
+    """Try providers in `order`; return (provider_name, reply).
+
+    The next provider is tried only if the current one fails before sending any text,
+    so a half-printed reply is never followed by a different one.
+    """
+    errors = []
+    for p in map(BY_NAME.get, order):
+        sent = False
+
+        def track(name, piece):
+            nonlocal sent
+            sent = True
+            on_token(name, piece)
+
+        try:
+            return p[0], call(*p, messages, track if on_token else None)
+        except LookupError as e:  # key not configured
+            errors.append(f"{p[0]}: {e}")
+        except (OSError, http.client.HTTPException, ValueError, KeyError, IndexError, TypeError) as e:  # network, HTTP, bad JSON
+            if sent:
+                raise RuntimeError(f"{p[0]} failed mid-answer: {http_error(e)}") from e
+            errors.append(f"{p[0]}: {http_error(e)}")
     raise RuntimeError("All providers failed:\n  " + "\n  ".join(errors))
 
 
-def ask(messages: list[Message], provider: str | None, stream: bool, prefix: str) -> str:
-    """Call `chat`, print the reply (streamed or whole) after `prefix`, return the reply text.
-
-    `prefix` may contain `{name}`, replaced by the provider that answered.
-    """
+def ask(messages: list[dict], order: list[str], stream: bool, prefix: str) -> tuple[str, str]:
+    """Print the reply after `prefix` ({name} = provider). Returns (provider, reply)."""
     if not stream:
-        name, reply = chat(messages, provider)
+        name, reply = chat(messages, order)
         print(prefix.format(name=name) + reply)
-        return reply
+        return name, reply
 
     started = False
 
     def on_token(name: str, piece: str) -> None:
         nonlocal started
         if not started:
-            print(prefix.format(name=name), end="", flush=True)
+            sys.stdout.write(prefix.format(name=name))
             started = True
-        print(piece, end="", flush=True)
+        sys.stdout.write(piece)
+        sys.stdout.flush()
 
     try:
-        _, reply = chat(messages, provider, on_token=on_token)
+        return chat(messages, order, on_token)
     finally:
         if started:
-            print()  # finish the line, even if the stream broke
-    return reply
+            print()
 
 
-def trim(history: list[Message], max_messages: int) -> list[Message]:
-    """Keep the system prompt (if any) plus the last `max_messages` messages.
-
-    Free tiers have small token limits, so very long histories would start failing.
-    """
-    system = [m for m in history[:1] if m["role"] == "system"]
-    rest = history[len(system):]
-    return system + rest[-max_messages:]
-
-
-def repl(provider: str | None, system: str | None, max_messages: int, stream: bool) -> int:
-    base: list[Message] = [{"role": "system", "content": system}] if system else []
+def repl(order: list[str], system: str | None, max_messages: int, stream: bool) -> int:
+    base = [{"role": "system", "content": system}] if system else []
     history = list(base)
     print("Chat started. Commands: /reset, /exit (or Ctrl+D).")
     while True:
@@ -202,39 +170,49 @@ def repl(provider: str | None, system: str | None, max_messages: int, stream: bo
             continue
 
         history.append({"role": "user", "content": text})
-        history = trim(history, max_messages)
+        # Keep the system prompt + the last N messages (free tiers have small limits).
+        history = base + history[len(base):][-max_messages:]
         try:
-            reply = ask(history, provider, stream, prefix="[{name}]> ")
+            name, reply = ask(history, order, stream, prefix="[{name}]> ")
         except RuntimeError as e:
             history.pop()  # drop the unanswered message so the user can retry
             print(e, file=sys.stderr)
             continue
+        except KeyboardInterrupt:  # Ctrl+C stops the current answer, not the chat
+            history.pop()
+            print("\n(interrupted)")
+            continue
         history.append({"role": "assistant", "content": reply})
+        order = [name] + [n for n in order if n != name]  # reuse the provider that worked
 
 
 def main() -> int:
-    load_dotenv()
+    import argparse  # only needed here; keeps module import light
+
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("prompt", nargs="?", help="one-off question; omit to start an interactive chat")
-    parser.add_argument("--provider", choices=[p.name for p in PROVIDERS],
-                        help="use only this provider (default: try all in order)")
+    parser.add_argument("--provider", choices=NAMES, help="use only this provider (default: try all in order)")
     parser.add_argument("--system", help="system prompt for the chat")
-    parser.add_argument("--max-history", type=int, default=20,
-                        help="messages kept in chat history (default: 20)")
+    parser.add_argument("--max-history", type=int, default=20, help="messages kept in chat history (default: 20)")
     parser.add_argument("--no-stream", dest="stream", action="store_false",
                         help="print the reply only once it is complete")
     args = parser.parse_args()
+    load_env()
+    order = [args.provider] if args.provider else NAMES
 
     if args.prompt is None:
-        return repl(args.provider, args.system, args.max_history, args.stream)
+        return repl(order, args.system, args.max_history, args.stream)
 
-    messages: list[Message] = [{"role": "system", "content": args.system}] if args.system else []
+    messages = [{"role": "system", "content": args.system}] if args.system else []
     messages.append({"role": "user", "content": args.prompt})
     try:
-        ask(messages, args.provider, args.stream, prefix="[{name}] ")
+        ask(messages, order, args.stream, prefix="[{name}] ")
     except RuntimeError as e:
         print(e, file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print()
+        return 130
     return 0
 
 

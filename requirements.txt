@@ -1,2 +1,1 @@
-openai>=1.40,<3
-python-dotenv>=1.0
+# No dependencies: client.py uses only the Python standard library (3.8+).

@@ -5,8 +5,10 @@ Sample Python client that calls free LLM APIs (from
 [awesome-free-llm-apis](https://github.com/mnfst/awesome-free-llm-apis)) and
 falls back to the next provider when one fails.
 
+No dependencies — only the Python standard library, so there is nothing to
+install and it starts instantly.
+
 ```bash
-pip install -r requirements.txt
 cp .env.example .env        # add the keys you have (any subset works)
 python client.py "Explain recursion in one sentence"
 python client.py --provider groq "Hello"
@@ -21,7 +23,8 @@ the error is shown instead of starting a different reply.
 
 In chat mode: `/reset` clears the history, `/exit` (or Ctrl+D) quits. Only the
 last `--max-history` messages (default 20) are sent, to stay within free-tier
-token limits.
+token limits. Once a provider answers, the chat keeps using it first, and
+Ctrl+C stops the current answer without leaving the chat.
 
 Providers tried in order (ones without a key set are skipped):
 
